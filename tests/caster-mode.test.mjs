@@ -1226,3 +1226,48 @@ test('replay: 2026-12-07 — advance, dead source at 0s, two hours frozen — re
   fireWindow('visibilitychange');
   assert.ok(loads >= 1, 'the chapter must be reloaded after the wake, not left dead until he taps play');
 });
+
+/* ---- Open Caster, one tap, playing. It used to be three (Caster → Audiobooks → Resume). ---- */
+
+const withResume = (context) => vm.runInContext(
+  "audiobookResume = { bookId:'b1', bookTitle:'a book', chapterId:'b1-ch2', chapterNumber:2, chapterTitle:'Chapter 2', navTitle:'a book', navParentId:'b1', navBack:[] }", context);
+
+const homeMarkup = (context) => vm.runInContext("document.querySelector('#view').innerHTML", context);
+
+test('the home page offers Continue listening, and one tap starts the book', async () => {
+  const boot = bootCaster();
+  const {context} = boot;
+  const chapters = chaptersOf('a book');
+  const client = makeJellyfinClient(chapters);
+  client.getFolderItems = async () => ({ Items: [audioItem(1), audioItem(2)] });
+  context.__client = client;
+  vm.runInContext("audiobookUser={Id:'u'}; audiobookClient=__client; state.shows=[{id:'s',title:'A show',artwork:'',episodes:[]}]; currentShowId=null; playerMode='podcast'", context);
+  withResume(context);
+  vm.runInContext('renderAll()', context);
+
+  const markup = homeMarkup(context);
+  assert.match(markup, /Continue listening/, 'the book he is part-way through must be reachable from the home page');
+  assert.match(markup, /a book · Ch 2: Chapter 2/, 'and it names the book and chapter without opening anything');
+
+  boot.elements.get('homeResume').dispatchEvent({type:'click'});
+  await flushChains(context);
+  assert.equal(vm.runInContext('playerMode', context), 'audiobook', 'one tap must be all it takes');
+  assert.match(vm.runInContext('audio.src', context), /b1-ch2/, 'and it must resume the chapter he stopped in');
+});
+
+test('the home page shows no Continue card when no book is in progress', async () => {
+  const {context} = bootCaster();
+  vm.runInContext("state.shows=[{id:'s',title:'A show',artwork:'',episodes:[]}]; playerMode='podcast'; renderAll()", context);
+  assert.doesNotMatch(homeMarkup(context), /Continue listening/,
+    'the card is a resume target, not decoration — it must not appear for a listener with no book open');
+});
+
+test('a listener with no podcast shows still gets Continue listening on the empty home', async () => {
+  const {context} = bootCaster();
+  vm.runInContext("state.shows=[]; playerMode='podcast'", context);
+  withResume(context);
+  vm.runInContext('renderAll()', context);
+  const markup = homeMarkup(context);
+  assert.match(markup, /Continue listening/, 'an empty podcast library must not hide the audiobook in progress');
+  assert.match(markup, /No shows yet/);
+});
