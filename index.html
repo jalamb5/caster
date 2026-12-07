@@ -245,8 +245,8 @@ input[type=range]{width:100%;accent-color:var(--accent);}
 <div class="toast" id="toast"></div>
 
 <script type="module">
-import { JellyfinClient, createDeviceId, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, genericNormalizeChapters } from './jellyfin.mjs?v=15';
-import { appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate } from './sleep.mjs?v=15';
+import { JellyfinClient, createDeviceId, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, genericNormalizeChapters } from './jellyfin.mjs?v=16';
+import { appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate } from './sleep.mjs?v=16';
 'use strict';
 /* ============================================================
    Caster — shuffle your podcasts. Single-file PWA.
@@ -368,7 +368,7 @@ async function downloadRandomBatch(count = 5){
    episode guid. New episodes appear after `python3 refresh_feeds.py` + push. */
 async function loadBundledShows(){
   try{
-    const r = await fetch('feeds.json?v=15');
+    const r = await fetch('feeds.json?v=16');
     if(!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
     state.bundledUpdated = data.updated || '';
@@ -648,7 +648,7 @@ function clearAudiobookResume(){
 const CASTER_BOOKMARK_KEY = 'caster.audiobooks.v1';
 // Shown on the audiobook screen so "which build is this phone running, and is it
 // actually connected" is answerable at a glance instead of by server forensics.
-const CASTER_BUILD = '2026-10-21a';
+const CASTER_BUILD = '2026-12-07a';
 // Persistent event log. Every "why did it stop reporting" question we have put to his
 // phone over three days is answerable from this buffer instead of a server probe.
 const CASTER_DIAG_KEY = 'caster.diag.v1';
@@ -1746,8 +1746,13 @@ function openSleepSheet(){
 // is what "it stopped instead of moving on" looks like from his side.
 const MEDIA_RECOVERY_ATTEMPTS = 3;
 const MEDIA_RECOVERY_DELAYS = [2000, 5000, 12000];
+const MEDIA_STALL_MS = 40000;
 let mediaRecoveryAttempts = 0;
 let mediaRecoveryTimer = null;
+let mediaRecoveryDeadline = 0;  // when the armed attempt was due — a timer a freeze can swallow
+let mediaRecoveryPending = null; // the attempt the timer owes, so a wake can run it
+let mediaClock = { pos: 0, at: 0 }; // last OBSERVED position: the one thing a freeze cannot lie about
+let mediaWakeAt = 0;            // last wake-up that could have retried a dead chapter
 let lastTimeupdateAt = 0;
 let lastStopReason = '';        // set only by OUR pauses, never by the browser's own
 let audiobookFinishedHandledFor = null;
@@ -1775,7 +1780,7 @@ function audiobookMediaFailed(why){
   const chapter = currentAudiobookChapter();
   if(!chapter) return false;
   if(lastStopReason) return false;                        // he paused; not ours to undo
-  if(mediaRecoveryTimer) return false;                    // one attempt already in flight
+  if(mediaRecoveryTimer || mediaRecoveryPending) return false;   // one attempt already in flight
   if(mediaRecoveryAttempts >= MEDIA_RECOVERY_ATTEMPTS){
     if(audiobookError.indexOf('could not be restarted') < 0){
       audiobookError = 'Playback stopped and could not be restarted — tap play';
@@ -1786,25 +1791,86 @@ function audiobookMediaFailed(why){
   }
   const position = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
   const delay = MEDIA_RECOVERY_DELAYS[mediaRecoveryAttempts] || MEDIA_RECOVERY_DELAYS[MEDIA_RECOVERY_DELAYS.length - 1];
+  if(mediaRecoveryAttempts === 0) probeStreamOnFailure();   // what the transport said, once per run
   mediaRecoveryAttempts += 1;
+  mediaRecoveryPending = { chapter, position };
+  mediaRecoveryDeadline = Date.now() + delay;
   diag(`media recovery ${mediaRecoveryAttempts}/${MEDIA_RECOVERY_ATTEMPTS} (${why}) in ${delay}ms from ${Math.round(position)}s`);
-  mediaRecoveryTimer = setTimeout(() => {
-    mediaRecoveryTimer = null;
-    const still = currentAudiobookChapter();
-    if(playerMode !== 'audiobook' || !still || still.id !== chapter.id || lastStopReason) return;
-    // Reload and let the EXISTING resume path do the seek: load() resets currentTime to 0
-    // and a seek before metadata arrives is dropped, so it has to land on loadedmetadata.
-    audiobookPendingResume = { chapterId: chapter.id, seconds: position, generation: audiobookPlaybackGeneration };
-    try { audio.load(); } catch(error){ diag(`media recovery load failed: ${error?.message||error}`); }
-    audio.playbackRate = speed;
-    audio.play().then(() => {
-      audiobookError = '';
-      diag(`media recovery ${mediaRecoveryAttempts} playing from ${Math.round(audio.currentTime||0)}s`);
-      if(!audiobookSession) ensureAudiobookSession(chapter, audiobookPlaybackGeneration, position);
-      renderAll();
-    }).catch(error => diag(`media recovery play rejected: ${error?.name||''} ${error?.message||''}`));
-  }, delay);
+  mediaRecoveryTimer = setTimeout(() => runMediaRecovery(mediaRecoveryPending), delay);
   return true;
+}
+// Split out of the timer callback so a wake can run an attempt the freeze swallowed: the
+// closure used to exist only inside setTimeout, so it died with the page (2026-12-07).
+function runMediaRecovery(pending){
+  mediaRecoveryTimer = null;
+  mediaRecoveryDeadline = 0;
+  if(!pending) return;
+  const chapter = pending.chapter;
+  const position = pending.position;
+  mediaRecoveryPending = null;
+  const still = currentAudiobookChapter();
+  if(playerMode !== 'audiobook' || !still || still.id !== chapter.id || lastStopReason) return;
+  // Reload and let the EXISTING resume path do the seek: load() resets currentTime to 0
+  // and a seek before metadata arrives is dropped, so it has to land on loadedmetadata.
+  audiobookPendingResume = { chapterId: chapter.id, seconds: position, generation: audiobookPlaybackGeneration };
+  try { audio.load(); } catch(error){ diag(`media recovery load failed: ${error?.message||error}`); }
+  audio.playbackRate = speed;
+  audio.play().then(() => {
+    audiobookError = '';
+    diag(`media recovery ${mediaRecoveryAttempts} playing from ${Math.round(audio.currentTime||0)}s`);
+    if(!audiobookSession) ensureAudiobookSession(chapter, audiobookPlaybackGeneration, position);
+    renderAll();
+  }).catch(error => diag(`media recovery play rejected: ${error?.name||''} ${error?.message||''}`));
+}
+function sampleMediaClock(){
+  mediaClock = { pos: Number(audio.currentTime) || 0, at: Date.now() };
+}
+// One predicate for "not playing, and nobody asked it to stop". It must NOT require
+// currentTime > 0: a chapter that dies before its first byte sits at exactly 0, the state
+// every other detector here rejects as "never played here" (2026-12-07: dead for 4 hours).
+function audiobookStalledIfDead(why, allowPausedAtZero){
+  if(playerMode !== 'audiobook' || !audio.src || audio.ended) return false;
+  if(lastStopReason || !currentAudiobookChapter()) return false;
+  const pos = Number(audio.currentTime) || 0;
+  // A pause mid-chapter belongs to the interruption path (visibility-gated); a pause at 0
+  // that we did not ask for is only recoverable from a VISIBLE page, hence the flag.
+  if(audio.paused && !(allowPausedAtZero && pos <= 0.5)) return false;
+  if(!mediaClock.at){ sampleMediaClock(); return false; }
+  // The position moved while nothing was watching — a frozen page, or a source that just
+  // loaded. Ancient timestamp, alive element.
+  if(Math.abs(pos - mediaClock.pos) >= 0.5){ sampleMediaClock(); return false; }
+  if(Date.now() - mediaClock.at < MEDIA_STALL_MS) return false;
+  return audiobookMediaFailed(why);
+}
+// Every "the page came back" path goes through here: a timer armed before a freeze never ran,
+// and an attempt spent while the screen was off must not be the last one of the night.
+function audiobookWakeCheck(why){
+  if(playerMode !== 'audiobook') return false;
+  if(mediaRecoveryPending && mediaRecoveryDeadline && Date.now() >= mediaRecoveryDeadline){
+    const pending = mediaRecoveryPending;
+    diag('media recovery timer survived a freeze — running it now');
+    clearTimeout(mediaRecoveryTimer);
+    mediaRecoveryTimer = null;
+    mediaRecoveryDeadline = 0;
+    runMediaRecovery(pending);
+    return true;
+  }
+  if(Date.now() - mediaWakeAt > 300000) mediaRecoveryAttempts = 0;   // a wake is a new budget
+  mediaWakeAt = Date.now();
+  return audiobookStalledIfDead(why, true);
+}
+// The element cannot say WHY it got no media. One ranged GET of the same URL can: a 502 from
+// the edge reads nothing like a 206 the demuxer refused. The stream URL is token-free by
+// design, so this carries nothing secret and starts no playback session.
+function probeStreamOnFailure(){
+  if(audio.readyState > 0) return;                   // it got bytes; the failure is downstream
+  const url = audio.currentSrc || audio.src;
+  if(!url) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5000);
+  fetch(url, { headers: { Range: 'bytes=0-0' }, signal: controller.signal })
+    .then(r => { clearTimeout(timer); diag(`stream probe ${r.status} ${(r.headers && r.headers.get('content-type')) || '-'}`); })
+    .catch(error => { clearTimeout(timer); diag(`stream probe failed: ${error?.name || ''} ${error?.message || ''}`); });
 }
 // A pause we did not ask for — screen lock, another app taking audio focus, a call — used to
 // be permanent: nothing resumed it, so the chapter never finished and the book never reached
@@ -1854,12 +1920,13 @@ function mediaState(){
 }
 ['play','playing','pause','ended','waiting','stalled','suspend','abort','emptied','error','loadedmetadata','loadeddata','durationchange','ratechange'].forEach(ev => audio.addEventListener(ev, () => {
   diag(`media ${ev} ${mediaState()}`);
-  if(ev === 'play'){ lastStopReason = ''; lastTimeupdateAt = Date.now(); }
+  if(ev === 'play'){ lastStopReason = ''; lastTimeupdateAt = Date.now(); sampleMediaClock(); }
   if(ev === 'error') audiobookMediaFailed('error');
 }));
 audio.addEventListener('timeupdate', () => {
   mediaLastPos = audio.currentTime;
   lastTimeupdateAt = Date.now();
+  sampleMediaClock();
   mediaRecoveryAttempts = 0;   // media is moving: a later failure starts fresh
 });
 audio.addEventListener('seeking', () => { mediaSeekFrom = mediaLastPos; diag(`media seeking ${Math.round(mediaSeekFrom)}->${Math.round(audio.currentTime||0)} ${mediaState()}`); });
@@ -1906,6 +1973,7 @@ window.addEventListener('visibilitychange', () => {
   diag(`visibility ${document.visibilityState} ${mediaState()}`);
   if(document.visibilityState !== 'visible') return;
   if(audiobookFinishIfDone('page visible')) return;
+  if(audiobookWakeCheck('page visible')) return;   // dead media: reload it, don't wait to be tapped
   if(playerMode !== 'audiobook' || !audiobookSession) return;
   // Audio may have been paused by the browser during background; resume if it was actively playing
   if(audio.paused && audio.currentTime > 0 && !audio.ended){
@@ -1915,6 +1983,7 @@ window.addEventListener('visibilitychange', () => {
 window.addEventListener('pageshow', (e) => {
   diag(`pageshow persisted=${e.persisted} ${mediaState()}`);
   if(audiobookFinishIfDone('pageshow')) return;
+  if(audiobookWakeCheck('pageshow')) return;
   if(!e.persisted || playerMode !== 'audiobook') return;
   // Restored from bfcache — audio state is gone, refresh from server position
   if(!audiobookActiveBookId || !audiobookActiveChapterId) return;
@@ -1934,8 +2003,8 @@ setInterval(() => {
   if(Date.now() - lastDiagAt > 25000) diag(`hb ${mediaState()}`);
   if(audiobookResumeIfInterrupted('watchdog')) return;
   // A stream that stops yielding media looks exactly like a chapter that ended: the clock
-  // stops and nothing says why. Recover it rather than waiting to be noticed.
-  if(playerMode === 'audiobook' && !audio.paused && !audio.ended && audio.currentTime > 0 && Date.now() - lastTimeupdateAt > 40000) audiobookMediaFailed('stalled 40s');
+  // stops and nothing says why. This also covers the chapter that never started at all.
+  audiobookStalledIfDead('stalled 40s');
 }, 30000);
 
 $('#addBtn').addEventListener('click', openAddModal);

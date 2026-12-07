@@ -794,12 +794,14 @@ test('recovery gives up loudly after three attempts instead of thrashing a dead 
 
 test('a stream that stops yielding media is recovered, not waited on', async () => {
   const {context, audio, fireInterval} = await playingChapter();
-  vm.runInContext('audio.currentTime = 300; audio.paused = false; lastTimeupdateAt = Date.now()', context);
+  // Since 2026-12-07 staleness is measured against the last OBSERVED media position, not the
+  // last timestamp: a page frozen for two hours must not read as a dead stream.
+  vm.runInContext('audio.currentTime = 300; audio.paused = false; lastTimeupdateAt = Date.now(); sampleMediaClock()', context);
   fireInterval(30000);
   assert.doesNotMatch(vm.runInContext("casterDiag.join(' | ')", context), /media recovery/,
     'a healthy stream must be left alone');
 
-  vm.runInContext('lastTimeupdateAt = Date.now() - 60000', context);
+  vm.runInContext('mediaClock.at = Date.now() - 60000', context);
   fireInterval(30000);
   assert.match(vm.runInContext("casterDiag.join(' | ')", context), /media recovery 1\/3 \(stalled 40s\)/,
     'a media clock that has stopped is a dead stream, and it must be recovered unattended');
@@ -1132,4 +1134,95 @@ test('a session request that never settles does not silence every later attempt'
   assert.match(log, /session attempt never settled — retrying with a fresh request/,
     '2026-10-21: one hung promise blocked the session for the whole night, silently');
   assert.equal((log.match(/session attempt \d+\/6/g) || []).length, 2, 'and a fresh attempt is made');
+});
+
+/* ---- 2026-12-07: the advance was clean, the stream delivered no bytes, and nothing in the
+   app could see a chapter sitting at 0s — then the page froze for two hours with the retry
+   still in its hand. These pin a recovery that survives both halves. ---- */
+
+test('the media clock sample moves with the position, and only then', async () => {
+  const {context, audio} = await playingChapter();
+  vm.runInContext('audio.currentTime = 120', context);
+  audio.dispatchEvent({type:'timeupdate'});
+  assert.equal(vm.runInContext('mediaClock.pos', context), 120);
+  assert.ok(vm.runInContext('mediaClock.at', context) > 0, 'the sample must carry when it was taken');
+});
+
+test('a chapter that dies before its first byte is recovered, not left at 0', async () => {
+  const {context, audio, fireInterval} = await playingChapter();
+  audio.load = () => {};
+  vm.runInContext("casterDiag.length = 0; audio.currentTime = 0; audio.paused = false; sampleMediaClock()", context);
+  fireInterval(30000);
+  assert.doesNotMatch(vm.runInContext("casterDiag.join(' | ')", context), /media recovery/,
+    'a chapter that has just started must not be treated as dead');
+
+  vm.runInContext('mediaClock.at = Date.now() - 60000', context);
+  fireInterval(30000);
+  assert.match(vm.runInContext("casterDiag.join(' | ')", context), /media recovery 1\/3 \(stalled 40s\)/,
+    'a source that never yields a byte sits at currentTime 0 — the state the old guard read as "never played here"');
+});
+
+test('a dead chapter is retried when the page comes back, not only when the element errors', async () => {
+  const {context, audio, fireWindow} = await playingChapter();
+  audio.load = () => {};
+  vm.runInContext("casterDiag.length = 0; audio.currentTime = 0; audio.paused = false; mediaClock = {pos:0, at: Date.now() - 7200000}; document.visibilityState = 'visible'", context);
+  fireWindow('visibilitychange');
+  assert.match(vm.runInContext("casterDiag.join(' | ')", context), /media recovery 1\/3 \(page visible\)/,
+    'after a freeze the timer is gone and the element will not error again — the wake is the only chance');
+});
+
+test('a chapter that kept playing while the page was frozen is not restarted on wake', async () => {
+  const {context, audio, fireWindow} = await playingChapter();
+  audio.load = () => {};
+  vm.runInContext("casterDiag.length = 0; audio.currentTime = 1400; audio.paused = false; mediaClock = {pos:1200, at: Date.now() - 7200000}; document.visibilityState = 'visible'", context);
+  fireWindow('visibilitychange');
+  assert.doesNotMatch(vm.runInContext("casterDiag.join(' | ')", context), /media recovery/,
+    'two hours of frozen page with the audio still advancing is not a failure');
+  assert.equal(vm.runInContext('mediaClock.pos', context), 1400,
+    'the observed position must refresh so the next check measures forward');
+});
+
+test('a recovery armed before the freeze runs when the page comes back', async () => {
+  const {context, audio, fireWindow} = await playingChapter();
+  let loads = 0; audio.load = () => { loads += 1; };
+  vm.runInContext("casterDiag.length = 0; audio.currentTime = 300; audio.paused = false; sampleMediaClock()", context);
+  audio.dispatchEvent({type:'error'});                  // arms attempt 1 with a 2s timer
+  assert.equal(loads, 0);
+  vm.runInContext("mediaRecoveryDeadline = Date.now() - 60000; document.visibilityState = 'visible'", context);
+  fireWindow('visibilitychange');                        // the page was frozen when it was due
+  assert.equal(loads, 1, 'the attempt the freeze swallowed must still be made');
+  assert.match(vm.runInContext("casterDiag.join(' | ')", context), /media recovery timer survived a freeze/);
+});
+
+test('a source that never loads probes the URL and logs what came back', async () => {
+  const {context, audio} = await playingChapter();
+  vm.runInContext("fetch = async (url, opts) => { __probe = {url, range: opts && opts.headers && opts.headers.Range}; return {status: 502, headers: {get: () => 'text/html'}}; }", context);
+  vm.runInContext("casterDiag.length = 0; audio.currentTime = 0; audio.readyState = 0", context);
+  audio.dispatchEvent({type:'error'});
+  await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r));
+  const log = vm.runInContext("casterDiag.join(' | ')", context);
+  assert.match(log, /stream probe 502 text\/html/, 'the log must name the transport, not only the demuxer');
+  assert.equal(vm.runInContext('__probe.range', context), 'bytes=0-0', 'one byte, ranged — not a whole chapter');
+});
+
+test('replay: 2026-12-07 — advance, dead source at 0s, two hours frozen — recovers on wake', async () => {
+  const {context, audio, fireInterval, fireWindow} = await playingChapter();
+  let loads = 0; audio.load = () => { loads += 1; };
+  vm.runInContext("casterDiag.length = 0; document.visibilityState = 'hidden'", context);
+
+  // 07:24:02 — the advance loaded the next chapter; nothing was ever fetched
+  vm.runInContext("audio.currentTime = 0; audio.duration = NaN; audio.paused = false; sampleMediaClock()", context);
+  audio.dispatchEvent({type:'waiting'});
+  audio.dispatchEvent({type:'stalled'});
+
+  // 07:25:03 — the watchdog tick that used to do nothing
+  vm.runInContext('mediaClock.at = Date.now() - 61000', context);
+  fireInterval(30000);
+  assert.match(vm.runInContext("casterDiag.join(' | ')", context), /media recovery 1\/3/,
+    'without this the log is silent from 07:25 to 09:21 and the night is lost');
+
+  // ...the page froze with that retry in hand; 09:21:38 the wake finds it still at 0
+  vm.runInContext("mediaRecoveryAttempts = 3; mediaClock.at = Date.now() - 7000000; mediaRecoveryDeadline = Date.now() - 7000000; document.visibilityState = 'visible'", context);
+  fireWindow('visibilitychange');
+  assert.ok(loads >= 1, 'the chapter must be reloaded after the wake, not left dead until he taps play');
 });
