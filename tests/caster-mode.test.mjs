@@ -114,25 +114,66 @@ test('starting a chapter writes a pointer bookmark, never a cached Jellyfin posi
     'a pointer, not a position cache — the server owns how far in you are');
 });
 
-test('chapter-end stops at final chapter and does not roll into the next book', async () => {
-  const {context}=bootCaster();
-  const result=vm.runInContext(`(()=>{
-    window.MediaMetadata=class{constructor(values){Object.assign(this,values)}};
-    audiobookClient={reportStopped:async()=>{}};
-    audiobookUser={Id:'alice'};
-    audiobookBooks=[
-      {id:'b1',title:'Book 1',missingChapterNumbers:[],duplicateChapterNumbers:[],chapters:[{id:'last',title:'last',chapterNumber:17,positionTicks:0}]},
-      {id:'b2',title:'Book 2',missingChapterNumbers:[],duplicateChapterNumbers:[],chapters:[{id:'next-book-first',title:'first',chapterNumber:1,positionTicks:0}]},
-    ];
-    audiobookActiveBookId='b1';audiobookActiveChapterId='last';audiobookSession={playSessionId:'real-session',mediaSourceId:'source'};
-    playerMode='audiobook';audio.currentTime=15;audio.paused=false;
-    nextAudiobookChapter();
-    return Promise.resolve(audiobookReportChain).then(()=>({book:audiobookActiveBookId,chapter:audiobookActiveChapterId,paused:audio.paused}));
-  })()`,context);
-  const state=await result;
-  assert.equal(state.book,'b1');
-  assert.equal(state.chapter,'last');
-  assert.equal(state.paused,true);
+// A series is his author folder: one folder per book. End of a book must continue the series
+// and, at the last book, wrap round to the first (his call, 2026-12-11).
+const seriesBook = (bookId, name, chapters = 2) => ({
+  id: bookId, name, type: 'Folder',
+  items: Array.from({length: chapters}, (_, i) => ({ Id: `${bookId}-ch${i+1}`, Name: `Chapter ${i+1}`, Type: 'AudioBook', RunTimeTicks: 6000000000 })),
+});
+const seriesClient = (folders, books) => ({
+  request: async () => ({ Id: books[0].id, ParentId: 'series' }),
+  getFolderItems: async (id) => ({ Items: id === 'series' ? folders.map(f => ({ Id: f.id, Name: f.name, Type: f.type })) : (books.find(b => b.id === id)?.items || []) }),
+  getPlaybackInfo: async (chapter) => ({ PlaySessionId: 'play-1', MediaSources: [{ Id: chapter.mediaSourceId }] }),
+  reportStarted: async () => {}, reportProgress: async () => {}, reportStopped: async () => {},
+});
+const playOutBook = async (playing, folders, books) => {
+  const {context} = bootCaster();
+  vm.runInContext("audiobookUser={Id:'u',Name:'Justin'};", context);
+  context.__client = seriesClient(folders, books);
+  context.__chapters = genericNormalizeChapters(playing.items).chapters;
+  vm.runInContext([
+    "audiobookClient=__client;",
+    'var chapterList = __chapters;',
+    "audiobooksNav = chapterList.slice(); audiobooksNavTitle = 'a book'; audiobooksNavParentId = '" + playing.id + "';",
+    "audiobookBooks = []; audiobookActiveBookId = '" + playing.id + "'; audiobookActiveBookTitle = 'a book';",
+    "adoptAudiobookChapter('" + playing.id + "', chapterList[chapterList.length-1]);",
+    "playerMode='audiobook'; audio.currentTime = 600; audio.paused = false;",
+  ].join(';'), context, {timeout:5000});
+  vm.runInContext('nextAudiobookChapter()', context, {timeout:5000});
+  for(let i = 0; i < 6; i++){ await new Promise(r => setImmediate(r)); await flushChains(context, 2); }
+  return context;
+};
+
+test('the end of a book starts the next book in the series', async () => {
+  const b1 = seriesBook('b1', '01 Book One'), b2 = seriesBook('b2', '02 Book Two');
+  const context = await playOutBook(b1, [b1, b2], [b1, b2]);
+
+  assert.equal(vm.runInContext('audiobookActiveBookId', context), 'b2', 'the next book must start, not "end of this book"');
+  assert.equal(vm.runInContext('audiobookActiveChapterId', context), 'b2-ch1', 'from its first chapter');
+  assert.equal(vm.runInContext('getCurrentChapters().length', context), 2, 'and its own chapter list, not the old book\'s');
+  assert.equal(vm.runInContext('audiobookResume.bookTitle', context), '02 Book Two', 'the resume card names the book that is playing');
+  assert.match(vm.runInContext("casterDiag.join(' | ')", context), /end of book — starting 02 Book Two/);
+});
+
+test('the last book in a series wraps round to the first', async () => {
+  const b1 = seriesBook('b1', '01 Book One'), b2 = seriesBook('b2', '02 Book Two');
+  const context = await playOutBook(b2, [b1, b2], [b1, b2]);
+
+  assert.equal(vm.runInContext('audiobookActiveBookId', context), 'b1', 'the series restarts instead of stopping the night');
+  assert.equal(vm.runInContext('audiobookActiveChapterId', context), 'b1-ch1');
+  assert.equal(vm.runInContext('audio.currentTime', context), 0, 'a restart begins at the beginning');
+  assert.equal(vm.runInContext('audio.paused', context), false, 'and it is playing');
+});
+
+test('a folder that is not a series of books is left alone at the end', async () => {
+  // The library root holds authors, folders AND loose single-file audiobooks: advancing there
+  // would wander into a stranger's book. Mixed children = not a series.
+  const loose = { id: 'loose', name: 'A Man Without a Country', type: 'AudioBook', items: [] };
+  const context = await playOutBook(seriesBook('b1', 'A Marvellous Light'), [seriesBook('b1', 'A Marvellous Light'), loose], []);
+
+  assert.equal(vm.runInContext('audiobookActiveBookId', context), 'b1', 'nothing to advance to');
+  assert.equal(vm.runInContext('audio.paused', context), true, 'playback stops where it was');
+  assert.doesNotMatch(vm.runInContext("casterDiag.join(' | ')", context), /end of book — starting/);
 });
 
 test('resume selection requires a real Jellyfin in-progress position', () => {
@@ -646,6 +687,53 @@ test('the session retry gives up loudly rather than retrying forever', async () 
   assert.match(vm.runInContext('audiobookSessionState', context), /gave up after 6 attempts/,
     'the readout must say how many attempts were made');
   assert.equal(reports.length, 0, 'no session, so nothing was reported');
+});
+
+test('a session budget spent on an outage refills once the audio has kept playing', async () => {
+  // 2026-12-11: a 6-attempt burst during a network drop left the chapter playing with no
+  // session for hours, so nothing it did reached the server again. Five minutes of audio proves
+  // the stream came back.
+  const {context} = bootCaster();
+  vm.runInContext("audiobookUser={Id:'u',Name:'Justin'};", context);
+  const chapters = chaptersOf('a book');
+  let calls = 0;
+  const client = makeJellyfinClient(chapters);
+  client.getPlaybackInfo = async () => { calls += 1; throw new Error('server unreachable'); };
+  context.__client = client;
+  makeChapterContext(context, chapters);
+  vm.runInContext('audiobookClient=__client;', context, {timeout:5000});
+
+  const attempt = () => vm.runInContext(
+    'ensureAudiobookSession(chapterList[0], audiobookPlaybackGeneration, audio.currentTime)', context, {timeout:5000});
+  for(let i = 0; i < 6; i++){ await attempt(); await flushChains(context); }
+  const spent = calls;
+  vm.runInContext('audio.currentTime = 900', context);      // playout continues while the server is gone
+
+  await attempt();
+  await flushChains(context);
+  assert.equal(calls, spent + 1, 'a real attempt must be made again, not silently dropped');
+  assert.match(vm.runInContext("casterDiag.join(' | ')", context), /session budget refilled/);
+});
+
+test('a dead stream cannot refill its own recovery budget', async () => {
+  // Every attempt in the 2026-12-11 log read 1/3: the stray timeupdate a dead source still
+  // fires was zeroing the cap, so it reloaded the same URL ~50 times in half an hour.
+  const {context, audio, fireTimeout} = await playingChapter();
+  audio.load = () => {};
+  audio.readyState = 0;                                     // a source that yields no bytes
+  vm.runInContext('audio.currentTime = 500', context);
+  for(const delay of [2000, 5000, 12000]){
+    audio.dispatchEvent({type:'timeupdate'});
+    audio.dispatchEvent({type:'error'});
+    fireTimeout(delay);
+  }
+  audio.dispatchEvent({type:'timeupdate'});
+  audio.dispatchEvent({type:'error'});                      // a fourth failure must end it
+
+  const log = vm.runInContext("casterDiag.join(' | ')", context);
+  assert.match(log, /media recovery gave up after 3 attempts/,
+    'three reloads then a loud stop — not an endless one');
+  assert.equal(vm.runInContext('mediaRecoveryTimer ? 1 : 0', context), 0, 'nothing left in flight');
 });
 
 test('the diagnostic log records the session lifecycle and is persisted and bounded', async () => {

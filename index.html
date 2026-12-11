@@ -246,8 +246,8 @@ input[type=range]{width:100%;accent-color:var(--accent);}
 <div class="toast" id="toast"></div>
 
 <script type="module">
-import { JellyfinClient, createDeviceId, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, genericNormalizeChapters } from './jellyfin.mjs?v=17';
-import { appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate } from './sleep.mjs?v=17';
+import { JellyfinClient, createDeviceId, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, genericNormalizeChapters } from './jellyfin.mjs?v=18';
+import { appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate } from './sleep.mjs?v=18';
 'use strict';
 /* ============================================================
    Caster — shuffle your podcasts. Single-file PWA.
@@ -369,7 +369,7 @@ async function downloadRandomBatch(count = 5){
    episode guid. New episodes appear after `python3 refresh_feeds.py` + push. */
 async function loadBundledShows(){
   try{
-    const r = await fetch('feeds.json?v=17');
+    const r = await fetch('feeds.json?v=18');
     if(!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
     state.bundledUpdated = data.updated || '';
@@ -649,7 +649,7 @@ function clearAudiobookResume(){
 const CASTER_BOOKMARK_KEY = 'caster.audiobooks.v1';
 // Shown on the audiobook screen so "which build is this phone running, and is it
 // actually connected" is answerable at a glance instead of by server forensics.
-const CASTER_BUILD = '2026-12-07b';
+const CASTER_BUILD = '2026-12-11a';
 // Persistent event log. Every "why did it stop reporting" question we have put to his
 // phone over three days is answerable from this buffer instead of a server probe.
 const CASTER_DIAG_KEY = 'caster.diag.v1';
@@ -1019,7 +1019,14 @@ async function stopAudiobookSession(){
 // no session, no reports, no error anywhere on screen. Give up loudly instead.
 const SESSION_TIMEOUT_MS = 8000;
 const SESSION_ATTEMPTS = 6;
+// A spent budget must not outlive the outage it was spent on. On 2026-12-11 the server was
+// unreachable for three hours mid-book; six attempts burned in ten seconds, and because
+// nothing reset the counter the chapter then played on with no session and never reported a
+// position again. Five minutes of audio PROVES the stream came back, so the budget refills
+// then — measured in media seconds, so a dead chapter (position never moves) stays quiet.
+const SESSION_REFILL_MEDIA_S = 300;
 let audiobookSessionAttempts = 0;
+let audiobookSessionFailedAtPos = 0;   // where the media was when the last attempt failed
 function withSessionTimeout(promise, ms = SESSION_TIMEOUT_MS){
   let timer;
   const timeout = new Promise((_, reject) => {
@@ -1045,6 +1052,11 @@ function ensureAudiobookSession(chapter, generation, positionSeconds){
   if(audiobookSessionPromise && Date.now() - audiobookSessionStartedAt > SESSION_TIMEOUT_MS + 2000){
     diag('session attempt never settled — retrying with a fresh request');
     audiobookSessionPromise = null;
+  }
+  // Media that has genuinely moved on is evidence the server is reachable again.
+  if(audiobookSessionAttempts >= SESSION_ATTEMPTS && Math.abs(audio.currentTime - audiobookSessionFailedAtPos) >= SESSION_REFILL_MEDIA_S){
+    diag('session budget refilled — the audio has kept playing');
+    audiobookSessionAttempts = 0;
   }
   if(!audiobookSessionPromise){
     audiobookSessionStartedAt = Date.now();
@@ -1081,6 +1093,7 @@ async function openAudiobookSession(chapter, generation, positionSeconds){
     return true;
   }catch(error){
     if(generation === audiobookPlaybackGeneration){
+      audiobookSessionFailedAtPos = Number(audio.currentTime) || 0;
       audiobookSessionState = 'failed: ' + (error?.message || 'unknown');
       audiobookError = error?.message || 'Could not start Jellyfin playback session';
       // the bare message said "null (reading 'style')" and named no line; the stack does
@@ -1090,7 +1103,7 @@ async function openAudiobookSession(chapter, generation, positionSeconds){
     return false;
   }
 }
-async function startAudiobookSession(book,chapter,{positionTicks=chapter.positionTicks||0,autoplay=true}={}){
+async function startAudiobookSession(book,chapter,{positionTicks=chapter.positionTicks||0,autoplay=true,bookTitle,chapters}={}){
   if(!audiobookClient) throw new Error('Sign in to Jellyfin first');
   const generation=++audiobookPlaybackGeneration;
   cancelAudiobookReportTimer();
@@ -1104,13 +1117,17 @@ async function startAudiobookSession(book,chapter,{positionTicks=chapter.positio
     });
   }
   adoptAudiobookChapter(book.id, chapter);
+  // A cross-book advance brings its own chapter list and title: the browse view still holds
+  // the book that just ended, so neither can be read from it.
+  if(chapters) audiobookActiveChapterList = chapters;
+  if(bookTitle) audiobookActiveBookTitle = bookTitle;
   audiobookSession=null;
   audiobookSessionState='starting';
   playerMode='audiobook'; currentShowId=null; currentGuid=null;
   // Remember this as the resume target so the root view can offer quick-start
   audiobookResume = {
     bookId: book.id,
-    bookTitle: audiobooksNavTitle || 'Audiobook',
+    bookTitle: bookTitle || audiobooksNavTitle || 'Audiobook',
     chapterId: chapter.id,
     chapterTitle: String(chapter.title || ''),
     chapterNumber: chapter.chapterNumber || 0,
@@ -1138,6 +1155,7 @@ async function startAudiobookSession(book,chapter,{positionTicks=chapter.positio
       })
     : Promise.resolve();
   audiobookSessionAttempts = 0;
+  audiobookSessionFailedAtPos = 0;
   audiobookFinishedHandledFor = null;
   diag(`chapter start: ${chapter.title || chapter.id}`);
   await ensureAudiobookSession(chapter, generation, ticksToSeconds(startTicks)||0);
@@ -1171,10 +1189,44 @@ function nextAudiobookChapter(){
     const position=audio.currentTime;
     audio.pause();
     if(audiobookSession) queueAudiobookReport('stopped',position,true).then(()=>{audiobookSession=null;});
-    toast('End of this book');
+    // End of a book is not the end of the night: continue the series, wrapping to book one.
+    advanceToNextBook().then(moved=>{ if(!moved) toast('End of this book'); });
     return;
   }
   playAudiobook(audiobookActiveBookId, next.id, {positionTicks:next.positionTicks||0,autoplay:true});
+}
+// His author folders hold one folder per book (01-The Colour Of Magic, 1 HARRY POTTER …), so the
+// next book in the series is the next sibling folder that has chapters, and the LAST book wraps
+// back to the first. A folder whose siblings are not ALL folders is not a series — that is what
+// keeps a library root holding loose single-file audiobooks from advancing into a stranger's book.
+let audiobookBookAdvanceInFlight = false;
+async function advanceToNextBook(){
+  if(audiobookBookAdvanceInFlight || !audiobookClient || !audiobookActiveBookId) return false;
+  audiobookBookAdvanceInFlight = true;
+  try{
+    const item = await audiobookClient.request(`/Items/${encodeURIComponent(audiobookActiveBookId)}`);
+    if(!item?.ParentId) return false;
+    const siblings = await audiobookClient.getFolderItems(item.ParentId);
+    const folders = (siblings.Items || []).filter(i => i.Id);
+    if(!folders.length || folders.some(i => i.Type !== 'Folder')) return false;
+    const index = folders.findIndex(i => i.Id === audiobookActiveBookId);
+    if(index < 0) return false;
+    // Next book first, then wrap round to the first — one book alone leaves nothing to try.
+    for(const folder of folders.slice(index+1).concat(folders.slice(0, index))){
+      const { chapters } = genericNormalizeChapters((await audiobookClient.getFolderItems(folder.Id)).Items || []);
+      if(!chapters.length) continue;
+      diag(`end of book — starting ${folder.Name}`);
+      startAudiobookSession({ id: folder.Id }, chapters[0], { positionTicks: 0, autoplay: true, bookTitle: folder.Name, chapters });
+      return true;
+    }
+    diag('end of book — no other book in this series');
+    return false;
+  }catch(error){
+    diag(`next book lookup failed: ${error?.message || error}`);
+    return false;
+  }finally{
+    audiobookBookAdvanceInFlight = false;
+  }
 }
 function previousAudiobookChapter(){
   const chapter = currentAudiobookChapter();
@@ -1938,7 +1990,10 @@ audio.addEventListener('timeupdate', () => {
   mediaLastPos = audio.currentTime;
   lastTimeupdateAt = Date.now();
   sampleMediaClock();
-  mediaRecoveryAttempts = 0;   // media is moving: a later failure starts fresh
+  // A dead source still fires a stray timeupdate (2026-12-11: every attempt logged 1/3, ~50
+  // reloads of the same URL in half an hour, so this reset was zeroing the cap each time).
+  // Only media that has actually yielded bytes earns a fresh budget.
+  if(audio.readyState >= 2) mediaRecoveryAttempts = 0;
 });
 audio.addEventListener('seeking', () => { mediaSeekFrom = mediaLastPos; diag(`media seeking ${Math.round(mediaSeekFrom)}->${Math.round(audio.currentTime||0)} ${mediaState()}`); });
 audio.addEventListener('seeked', () => { diag(`media seeked ${mediaSeekFrom===null?'?':Math.round(mediaSeekFrom)}->${Math.round(audio.currentTime||0)} ${mediaState()}`); mediaLastPos = audio.currentTime; mediaSeekFrom = null; });
