@@ -83,12 +83,13 @@ const authHeader = 'MediaBrowser Client="Caster", Device="NightSim", DeviceId="c
 let jf = null;
 
 function serverUrl() {
-  if (process.env.CASTER_SERVER) return process.env.CASTER_SERVER.replace(/\/$/, '');
-  // Derived from history, never committed: this repo is public (ISA ISC-4).
-  const history = execFileSync('git', ['log', '-p', '--all', '-S', 'invalid.example'], { cwd: REPO, maxBuffer: 64 * 1024 * 1024 }).toString();
-  const hit = history.match(/https:\/\/[a-z0-9.-]+\.(?:com|org|net)/i);
-  if (!hit) throw new Error('no server URL — set CASTER_SERVER=https://your.jellyfin.host');
-  return hit[0];
+  if (process.env.CASTER_SERVER || process.env.JELLYFIN_SERVER) return (process.env.CASTER_SERVER || process.env.JELLYFIN_SERVER).replace(/\/$/, '');
+  try {
+    // Same rule as live.test.mjs: the URL was scrubbed from HEAD but survives in history, so
+    // derive it at runtime and never write it here (this repo is public, ISA ISC-4).
+    const hist = execFileSync('git', ['show', 'e87108b:ISA.md'], { encoding: 'utf8', cwd: REPO });
+    return (hist.match(/https:\/\/jellyfin[^\s)"]+/) || [])[0] || null;
+  } catch { return null; }
 }
 
 async function connectJellyfin() {
