@@ -246,8 +246,8 @@ input[type=range]{width:100%;accent-color:var(--accent);}
 <div class="toast" id="toast"></div>
 
 <script type="module">
-import { JellyfinClient, createDeviceId, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, genericNormalizeChapters } from './jellyfin.mjs?v=20';
-import { appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate } from './sleep.mjs?v=20';
+import { JellyfinClient, createDeviceId, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, genericNormalizeChapters } from './jellyfin.mjs?v=21';
+import { appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate } from './sleep.mjs?v=21';
 'use strict';
 /* ============================================================
    Caster — shuffle your podcasts. Single-file PWA.
@@ -346,20 +346,31 @@ async function prefetchNextChapter(){
   if(playerMode !== 'audiobook' || !audiobookClient) return false;
   if(chapterPrefetchInFlight) return false;
   const chapter = currentAudiobookChapter();
-  const next = chapter && nextChapter(getCurrentChapters(), chapter.id);
-  if(!next) return false;
-  if(prefetchedChapter && prefetchedChapter.chapterId === next.id) return true;   // already warm
-  if(chapterPrefetchTriedFor === next.id) return false;
+  if(!chapter) return false;
   if(navigator.connection?.saveData) return false;   // never spend his data plan on a guess
-  chapterPrefetchTriedFor = next.id;
   chapterPrefetchInFlight = (async () => {
     try{
-      const response = await fetch(chapterStreamUrl(next));
+      // The next chapter in this book, or — at the last chapter — the first of the next book,
+      // so the series wrap is local too. One rule for both: whatever plays next is what we fetch.
+      const inBook = nextChapter(getCurrentChapters(), chapter.id);
+      const nextBook = inBook ? null : await nextBookInSeries();
+      const target = inBook ? { chapter: inBook }
+        : nextBook ? { chapter: nextBook.chapters[0], bookId: nextBook.id, bookTitle: nextBook.name, chapters: nextBook.chapters }
+        : null;
+      if(!target) return false;
+      if(prefetchedChapter && prefetchedChapter.chapterId === target.chapter.id) return true;
+      if(chapterPrefetchTriedFor === target.chapter.id) return false;
+      chapterPrefetchTriedFor = target.chapter.id;
+      const response = await fetch(chapterStreamUrl(target.chapter));
       if(!response.ok) throw new Error('HTTP ' + response.status);
       const url = URL.createObjectURL(await response.blob());
       if(prefetchedChapter){ try{ URL.revokeObjectURL(prefetchedChapter.url); }catch(e){} }
-      prefetchedChapter = { chapterId: next.id, url };
-      diag(`prefetched next chapter: ${next.title || next.id}`);
+      prefetchedChapter = {
+        chapterId: target.chapter.id, url,
+        fromBookId: audiobookActiveBookId,          // only valid while that book is playing
+        bookId: target.bookId, bookTitle: target.bookTitle, chapters: target.chapters,
+      };
+      diag(`prefetched next chapter: ${target.chapter.title || target.chapter.id}`);
       return true;
     }catch(error){
       chapterPrefetchTriedFor = null;        // the watchdog may try again later
@@ -418,7 +429,7 @@ async function downloadRandomBatch(count = 5){
    episode guid. New episodes appear after `python3 refresh_feeds.py` + push. */
 async function loadBundledShows(){
   try{
-    const r = await fetch('feeds.json?v=20');
+    const r = await fetch('feeds.json?v=21');
     if(!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
     state.bundledUpdated = data.updated || '';
@@ -698,7 +709,7 @@ function clearAudiobookResume(){
 const CASTER_BOOKMARK_KEY = 'caster.audiobooks.v1';
 // Shown on the audiobook screen so "which build is this phone running, and is it
 // actually connected" is answerable at a glance instead of by server forensics.
-const CASTER_BUILD = '2026-12-11c';
+const CASTER_BUILD = '2026-12-11d';
 // Persistent event log. Every "why did it stop reporting" question we have put to his
 // phone over three days is answerable from this buffer instead of a server probe.
 const CASTER_DIAG_KEY = 'caster.diag.v1';
@@ -1256,30 +1267,46 @@ function nextAudiobookChapter(){
 // back to the first. A folder whose siblings are not ALL folders is not a series — that is what
 // keeps a library root holding loose single-file audiobooks from advancing into a stranger's book.
 let audiobookBookAdvanceInFlight = false;
+// The next book folder in the series (his author folders hold one folder per book), wrapping to
+// the first. Returns its chapters too, so an advance needs no further network.
+async function nextBookInSeries(){
+  if(!audiobookClient || !audiobookActiveBookId) return null;
+  try{
+    const item = await audiobookClient.request(`/Items/${encodeURIComponent(audiobookActiveBookId)}`);
+    if(!item?.ParentId) return null;
+    const siblings = await audiobookClient.getFolderItems(item.ParentId);
+    const folders = (siblings.Items || []).filter(i => i.Id);
+    // A folder whose siblings are not ALL folders is not a series: the library root also holds
+    // loose single-file audiobooks, and advancing there would wander into a stranger's book.
+    if(!folders.length || folders.some(i => i.Type !== 'Folder')) return null;
+    const index = folders.findIndex(i => i.Id === audiobookActiveBookId);
+    if(index < 0) return null;
+    // Next book first, then wrap round to the first — one book alone leaves nothing to try.
+    for(const folder of folders.slice(index+1).concat(folders.slice(0, index))){
+      const { chapters } = genericNormalizeChapters((await audiobookClient.getFolderItems(folder.Id)).Items || []);
+      if(chapters.length) return { id: folder.Id, name: folder.Name, chapters };
+    }
+    diag('end of book — no other book in this series');
+    return null;
+  }catch(error){
+    diag(`next book lookup failed: ${error?.message || error}`);
+    return null;
+  }
+}
 async function advanceToNextBook(){
   if(audiobookBookAdvanceInFlight || !audiobookClient || !audiobookActiveBookId) return false;
   audiobookBookAdvanceInFlight = true;
   try{
-    const item = await audiobookClient.request(`/Items/${encodeURIComponent(audiobookActiveBookId)}`);
-    if(!item?.ParentId) return false;
-    const siblings = await audiobookClient.getFolderItems(item.ParentId);
-    const folders = (siblings.Items || []).filter(i => i.Id);
-    if(!folders.length || folders.some(i => i.Type !== 'Folder')) return false;
-    const index = folders.findIndex(i => i.Id === audiobookActiveBookId);
-    if(index < 0) return false;
-    // Next book first, then wrap round to the first — one book alone leaves nothing to try.
-    for(const folder of folders.slice(index+1).concat(folders.slice(0, index))){
-      const { chapters } = genericNormalizeChapters((await audiobookClient.getFolderItems(folder.Id)).Items || []);
-      if(!chapters.length) continue;
-      diag(`end of book — starting ${folder.Name}`);
-      startAudiobookSession({ id: folder.Id }, chapters[0], { positionTicks: 0, autoplay: true, bookTitle: folder.Name, chapters });
-      return true;
-    }
-    diag('end of book — no other book in this series');
-    return false;
-  }catch(error){
-    diag(`next book lookup failed: ${error?.message || error}`);
-    return false;
+    // If the prefetch already walked into the next book, use it: the night's connection may be
+    // gone by now, and the chapters came with the audio.
+    const ready = prefetchedChapter && prefetchedChapter.fromBookId === audiobookActiveBookId && prefetchedChapter.bookId ? prefetchedChapter : null;
+    const next = ready
+      ? { id: ready.bookId, name: ready.bookTitle, chapters: ready.chapters }
+      : await nextBookInSeries();
+    if(!next) return false;
+    diag(`end of book — starting ${next.name}`);
+    startAudiobookSession({ id: next.id }, next.chapters[0], { positionTicks: 0, autoplay: true, bookTitle: next.name, chapters: next.chapters });
+    return true;
   }finally{
     audiobookBookAdvanceInFlight = false;
   }

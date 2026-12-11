@@ -1419,3 +1419,64 @@ test('a failed prefetch leaves streaming exactly as it was', async () => {
   await settle(context);
   assert.match(vm.runInContext('audio.src', context), /Audio\/b1-ch2\/stream/, 'the next chapter still streams live');
 });
+
+
+test('the last chapter of a book prefetches the first chapter of the next', async () => {
+  const b1 = seriesBook('b1', '01 Book One'), b2 = seriesBook('b2', '02 Book Two');
+  const {context} = bootCaster();
+  vm.runInContext("audiobookUser={Id:'u',Name:'Justin'};", context);
+  context.__client = seriesClient([b1, b2], [b1, b2]);
+  context.__chapters = genericNormalizeChapters(b1.items).chapters;
+  vm.runInContext(`
+    audiobookClient = __client;
+    audiobookServerUrl = 'https://example.test';
+    var chapterList = __chapters;
+    audiobooksNav = chapterList.slice(); audiobooksNavTitle = '01 Book One'; audiobooksNavParentId = 'b1';
+    audiobookBooks = []; audiobookActiveBookId = 'b1'; audiobookActiveBookTitle = '01 Book One';
+    adoptAudiobookChapter('b1', chapterList[chapterList.length-1]); playerMode = 'audiobook';
+    globalThis.__fetched = [];
+    fetch = async (url) => { __fetched.push(String(url)); return { ok:true, status:206, blob: async()=>new Blob(['x']) }; };
+  `, context, {timeout:5000});
+
+  await vm.runInContext("startAudiobookSession({id:'b1'}, chapterList[chapterList.length-1], {positionTicks:0, autoplay:true})", context, {timeout:5000});
+  await settle(context);
+
+  const fetched = vm.runInContext('__fetched', context);
+  assert.equal(fetched.length, 1, 'the wrap is downloaded while the last chapter plays');
+  assert.match(fetched[0], /b2-ch1/, "and it is the NEXT book's first chapter");
+  assert.equal(vm.runInContext('prefetchedChapter.bookId', context), 'b2', 'with the book it belongs to');
+});
+
+test('the series wrap plays with no network at all', async () => {
+  const b1 = seriesBook('b1', '01 Book One'), b2 = seriesBook('b2', '02 Book Two');
+  const {context} = bootCaster();
+  vm.runInContext("audiobookUser={Id:'u',Name:'Justin'};", context);
+  context.__client = seriesClient([b1, b2], [b1, b2]);
+  context.__chapters = genericNormalizeChapters(b1.items).chapters;
+  vm.runInContext(`
+    audiobookClient = __client;
+    audiobookServerUrl = 'https://example.test';
+    var chapterList = __chapters;
+    audiobooksNav = chapterList.slice(); audiobooksNavTitle = '01 Book One'; audiobooksNavParentId = 'b1';
+    audiobookBooks = []; audiobookActiveBookId = 'b1'; audiobookActiveBookTitle = '01 Book One';
+    adoptAudiobookChapter('b1', chapterList[chapterList.length-1]); playerMode = 'audiobook';
+    fetch = async () => ({ ok:true, status:206, blob: async()=>new Blob(['x']) });
+  `, context, {timeout:5000});
+  await vm.runInContext("startAudiobookSession({id:'b1'}, chapterList[chapterList.length-1], {positionTicks:0, autoplay:true})", context, {timeout:5000});
+  await settle(context);
+
+  // the network is gone: no API, no audio, nothing the wrap could fetch
+  vm.runInContext(`
+    audiobookClient = { request: async () => { throw new Error('offline'); }, getFolderItems: async () => { throw new Error('offline'); },
+                        getPlaybackInfo: async () => { throw new Error('offline'); }, reportStarted: async()=>{}, reportProgress: async()=>{}, reportStopped: async()=>{} };
+    fetch = async () => { throw new Error('offline'); };
+  `, context, {timeout:5000});
+
+  vm.runInContext('nextAudiobookChapter()', context, {timeout:5000});
+  await settle(context);
+
+  assert.equal(vm.runInContext('audiobookActiveBookId', context), 'b2', 'the next book starts without the server');
+  assert.equal(vm.runInContext('audiobookActiveChapterId', context), 'b2-ch1');
+  assert.match(vm.runInContext('audio.src', context), /^blob:/, 'from the prefetched audio, not a dead URL');
+  assert.equal(vm.runInContext('getCurrentChapters().length', context), 2, 'and it carries the new book\'s chapters');
+});

@@ -318,9 +318,15 @@ const scenarios = {
   async prefetch(app, { last }) {
     console.log('\nprefetch — the next chapter is on the device before the boundary arrives');
     const book = last;
-    const middle = book.chapters[Math.floor(book.chapters.length / 2)];
+    // Start on the chapter with the SHORTEST successor: the prefetch downloads whatever plays
+    // next, and a 30-minute chapter would make this scenario a slow download test.
+    let at = 0;
+    for(let i = 0; i < book.chapters.length - 1; i++){
+      if(book.chapters[i + 1].runTimeTicks < book.chapters[at + 1].runTimeTicks) at = i;
+    }
+    const middle = book.chapters[at];
+    const mark = await app.mark();          // before the start: the prefetch fires inside it
     await app.startFromContinue(book, middle);
-    const mark = await app.mark();
     const warm = await app.waitFor(/prefetched next chapter/, 150000, mark).catch(() => '');
     app.check('the next chapter is downloaded while this one plays', Boolean(warm), warm.slice(9));
 
@@ -345,6 +351,30 @@ const scenarios = {
     app.check('it continues the series instead of stopping', Boolean(started), started.slice(9));
     app.check('the book it starts is the first in the series (wrap)', started.includes(first.name), `expected "${first.name}"`);
     app.check('and the new book is playing', playing, `pos=${after.t} rs=${after.rs} ${/session ok/.test(lines) ? 'session ok' : 'NO SESSION'}`);
+  },
+
+  async wrap(app, { first, books }) {
+    console.log('\nseries wrap with the network gone — the boundary the prefetch reaches into');
+    const nextBook = books[books.indexOf(first) + 1] || first;
+    const mark = await app.mark();          // before the start: the prefetch fires inside it
+    await app.startFromContinue(first, first.chapters.at(-1));
+    const warm = await app.waitFor(/prefetched next chapter/, 180000, mark).catch(() => '');
+    app.check('the next book is fetched while this chapter plays', Boolean(warm), warm.slice(9));
+
+    // Block the network, not blob: URLs — a '*' pattern also covers blob: and would stop the
+    // prefetched audio itself from loading.
+    // Only https is blocked: this run serves the app from http://127.0.0.1, and a pattern that
+    // covers it also covers blob:http://127.0.0.1/… — which is the prefetched audio itself.
+    await app.cdp.send('Network.setBlockedURLs', { urls: ['https://*'] });
+    await app.seekToEnd();
+    const moved = await app.waitFor(/end of book — starting/, 45000, mark).catch(() => '');
+    const playing = await app.waitForMedia('!a.paused && a.readyState >= 2', 30000);
+    const lines = await app.since(mark);
+    // Cutting the network mid-stream can error the OUTGOING chapter — only the new book matters.
+    const afterAdvance = lines.slice(Math.max(0, lines.findIndex(l => /end of book — starting/.test(l)))).join(' | ');
+    app.check('it starts the next book with nothing reachable', Boolean(moved) && playing && !/media error/.test(afterAdvance), playing ? (moved || 'did not advance').slice(9) : 'the new book never played');
+    app.check('and it is the book it prefetched', Boolean(moved) && moved.includes(nextBook.name), nextBook.name);
+    await app.cdp.send('Network.setBlockedURLs', { urls: [] });
   },
 
   async api(app, { last }) {
@@ -372,10 +402,14 @@ const scenarios = {
     app.check('progress is flowing again', Boolean(await app.waitFor(/progress \d+s/, 40000, mark).catch(() => '')));
   },
 
-  async stream(app, { first }) {
+  async stream(app, { first, books }) {
     console.log('\nstream dead while the API works, then back — the 07:05 case');
+    const nextBook = books[books.indexOf(first) + 1] || first;
+    const upcoming = nextBook.chapters[0];
+    // Block ONLY the chapter that comes next: the current one keeps streaming, its prefetch
+    // cannot succeed, and the boundary is a genuinely dead source.
+    await app.cdp.send('Network.setBlockedURLs', { urls: [`*/Audio/${upcoming.id}/stream*`] });
     await app.startFromContinue(first, first.chapters.at(-1));
-    await app.cdp.send('Network.setBlockedURLs', { urls: ['*/Audio/*'] });
     const mark = await app.mark();
     await app.seekToEnd();
     const error = await app.waitFor(/media error/, 30000, mark);
@@ -420,7 +454,7 @@ const scenarios = {
   await connectJellyfin();
   const ctx = await targetSeries();
   const only = opt('only');
-  const run = only ? [only] : ['clean', 'end', 'prefetch', 'api', 'stream', 'hidden'];
+  const run = only ? [only] : ['clean', 'end', 'prefetch', 'wrap', 'api', 'stream', 'hidden'];
   for (const name of run) if (!scenarios[name]) throw new Error(`unknown scenario "${name}" — try: ${Object.keys(scenarios).join(', ')}`);
   console.log(`night-sim — series "${ctx.first.name}" … "${ctx.last.name}" (${ctx.books.length} books, ${ctx.last.chapters.length} chapters in the last)`);
 
@@ -428,6 +462,7 @@ const scenarios = {
     ctx.last.chapters.at(-1), ctx.last.chapters.at(-2), ctx.last.chapters.at(-3),
     ctx.last.chapters[Math.floor(ctx.last.chapters.length / 2)],
     ctx.first.chapters[0], ctx.first.chapters.at(-1),
+    (ctx.books[1] || ctx.first).chapters[0],
   ].filter(Boolean).map(chapter => [chapter.id, chapter])).values()];
   const originals = new Map();
   for (const chapter of chapters) originals.set(chapter.id, await storedTicks(chapter));
