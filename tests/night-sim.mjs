@@ -15,7 +15,7 @@
 //
 // SAFETY: it plays only the LAST book of the series (never the one being listened to — the rule
 // live.test.mjs follows) and restores every position it touched on the way out.
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readFileSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -83,13 +83,10 @@ const authHeader = 'MediaBrowser Client="Caster", Device="NightSim", DeviceId="c
 let jf = null;
 
 function serverUrl() {
-  if (process.env.CASTER_SERVER || process.env.JELLYFIN_SERVER) return (process.env.CASTER_SERVER || process.env.JELLYFIN_SERVER).replace(/\/$/, '');
-  try {
-    // Same rule as live.test.mjs: the URL was scrubbed from HEAD but survives in history, so
-    // derive it at runtime and never write it here (this repo is public, ISA ISC-4).
-    const hist = execFileSync('git', ['show', 'e87108b:ISA.md'], { encoding: 'utf8', cwd: REPO });
-    return (hist.match(/https:\/\/jellyfin[^\s)"]+/) || [])[0] || null;
-  } catch { return null; }
+  const env = process.env.CASTER_SERVER || process.env.JELLYFIN_SERVER;
+  if (env) return env.replace(/\/$/, '');
+  // .hermes/ is gitignored: the hostname lives on this machine, never in the public repo
+  return readFileSync(join(REPO, '.hermes/server-url'), 'utf8').trim().replace(/\/$/, '');
 }
 
 async function connectJellyfin() {

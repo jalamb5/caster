@@ -14,8 +14,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
-import { execSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { bootCaster, flushChains } from './harness.mjs';
 import { JellyfinClient } from '../jellyfin.mjs';
 
@@ -24,9 +23,8 @@ const credPath = `${process.env.HOME}/Documents/jellysecret.txt`;
 function resolveServer() {
   if (process.env.JELLYFIN_SERVER) return process.env.JELLYFIN_SERVER;
   try {
-    // the URL was scrubbed from HEAD but survives in history; derive it, never commit it
-    const hist = execSync('git show e87108b:ISA.md', { encoding: 'utf8', cwd: new URL('..', import.meta.url).pathname });
-    return hist.match(/https:\/\/jellyfin[^\s)"]+/)?.[0] || null;
+    // .hermes/ is gitignored and history was scrubbed, so the hostname lives on this machine only
+    return readFileSync(new URL('../.hermes/server-url', import.meta.url), 'utf8').trim() || null;
   } catch {
     return null;
   }
