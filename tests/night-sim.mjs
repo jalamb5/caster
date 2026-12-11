@@ -86,7 +86,8 @@ function serverUrl() {
   const env = process.env.CASTER_SERVER || process.env.JELLYFIN_SERVER;
   if (env) return env.replace(/\/$/, '');
   // .hermes/ is gitignored: the hostname lives on this machine, never in the public repo
-  return readFileSync(join(REPO, '.hermes/server-url'), 'utf8').trim().replace(/\/$/, '');
+  try { return readFileSync(join(REPO, '.hermes/server-url'), 'utf8').trim().replace(/\/$/, ''); }
+  catch { throw new Error('no server URL — set CASTER_SERVER=https://your.jellyfin.host (or write it to .hermes/server-url)'); }
 }
 
 async function connectJellyfin() {
