@@ -246,8 +246,8 @@ input[type=range]{width:100%;accent-color:var(--accent);}
 <div class="toast" id="toast"></div>
 
 <script type="module">
-import { JellyfinClient, createDeviceId, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, genericNormalizeChapters } from './jellyfin.mjs?v=19';
-import { appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate } from './sleep.mjs?v=19';
+import { JellyfinClient, createDeviceId, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, genericNormalizeChapters } from './jellyfin.mjs?v=20';
+import { appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate } from './sleep.mjs?v=20';
 'use strict';
 /* ============================================================
    Caster — shuffle your podcasts. Single-file PWA.
@@ -323,6 +323,55 @@ async function getCachedBlobUrl(ep){
   }catch(e){ return null; }
 }
 
+/* ---------- chapter prefetch (audiobooks) ---------- */
+// Audiobooks stream live: the element fetches a chapter as it plays, and the next one starts from
+// byte zero at the boundary — so a connection that drops there costs the rest of the night
+// (2026-12-11, 07:05:36: the advance to VERITASERUM never loaded). While a chapter plays we now
+// fetch the NEXT one to a blob on the device, so the boundary is local. A 20-minute chapter is
+// ~15MB; he has the room, and it is not spent on a metered connection (saveData).
+// In memory, not the Cache API, on purpose: playback must never await a cache read before
+// audio.play() (that is the hung-round-trip bug this app already had once).
+let chapterBlobUrl = null;      // the chapter playing right now, if it came from the prefetch
+let prefetchedChapter = null;   // { chapterId, url } — the next one, fetched but not yet played
+let chapterPrefetchInFlight = null;
+let chapterPrefetchTriedFor = null;
+
+function chapterStreamUrl(chapter){
+  return buildStreamUrl(audiobookServerUrl, chapter.id, chapter.mediaSourceId || chapter.id);
+}
+function revokeChapterBlob(){
+  if(chapterBlobUrl){ try{ URL.revokeObjectURL(chapterBlobUrl); }catch(e){} chapterBlobUrl = null; }
+}
+async function prefetchNextChapter(){
+  if(playerMode !== 'audiobook' || !audiobookClient) return false;
+  if(chapterPrefetchInFlight) return false;
+  const chapter = currentAudiobookChapter();
+  const next = chapter && nextChapter(getCurrentChapters(), chapter.id);
+  if(!next) return false;
+  if(prefetchedChapter && prefetchedChapter.chapterId === next.id) return true;   // already warm
+  if(chapterPrefetchTriedFor === next.id) return false;
+  if(navigator.connection?.saveData) return false;   // never spend his data plan on a guess
+  chapterPrefetchTriedFor = next.id;
+  chapterPrefetchInFlight = (async () => {
+    try{
+      const response = await fetch(chapterStreamUrl(next));
+      if(!response.ok) throw new Error('HTTP ' + response.status);
+      const url = URL.createObjectURL(await response.blob());
+      if(prefetchedChapter){ try{ URL.revokeObjectURL(prefetchedChapter.url); }catch(e){} }
+      prefetchedChapter = { chapterId: next.id, url };
+      diag(`prefetched next chapter: ${next.title || next.id}`);
+      return true;
+    }catch(error){
+      chapterPrefetchTriedFor = null;        // the watchdog may try again later
+      diag(`prefetch failed: ${error?.message || error}`);
+      return false;
+    }finally{
+      chapterPrefetchInFlight = null;
+    }
+  })();
+  return chapterPrefetchInFlight;
+}
+
 let cachedBlobUrl = null;
 function revokeCachedBlob(){
   if(cachedBlobUrl){ URL.revokeObjectURL(cachedBlobUrl); cachedBlobUrl = null; }
@@ -369,7 +418,7 @@ async function downloadRandomBatch(count = 5){
    episode guid. New episodes appear after `python3 refresh_feeds.py` + push. */
 async function loadBundledShows(){
   try{
-    const r = await fetch('feeds.json?v=19');
+    const r = await fetch('feeds.json?v=20');
     if(!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
     state.bundledUpdated = data.updated || '';
@@ -649,7 +698,7 @@ function clearAudiobookResume(){
 const CASTER_BOOKMARK_KEY = 'caster.audiobooks.v1';
 // Shown on the audiobook screen so "which build is this phone running, and is it
 // actually connected" is answerable at a glance instead of by server forensics.
-const CASTER_BUILD = '2026-12-11b';
+const CASTER_BUILD = '2026-12-11c';
 // Persistent event log. Every "why did it stop reporting" question we have put to his
 // phone over three days is answerable from this buffer instead of a server probe.
 const CASTER_DIAG_KEY = 'caster.diag.v1';
@@ -1138,7 +1187,13 @@ async function startAudiobookSession(book,chapter,{positionTicks=chapter.positio
   saveAudiobookResume();
   const userTicks=Number.isFinite(Number(chapter.positionTicks))?Number(chapter.positionTicks):0;
   const startTicks=Math.max(0,Number.isFinite(Number(positionTicks))?Number(positionTicks):userTicks);
-  audio.src=buildStreamUrl(audiobookServerUrl,chapter.id,chapter.mediaSourceId || chapter.id);
+  // A chapter the prefetch already downloaded plays from the device; anything else streams live.
+  // No await here: src must be set before audio.play() is issued (see the play-first pitfall).
+  const readyChapterUrl = prefetchedChapter && prefetchedChapter.chapterId === chapter.id ? prefetchedChapter.url : null;
+  if(readyChapterUrl) prefetchedChapter = null;          // ownership moves to the playing chapter
+  revokeChapterBlob();
+  chapterBlobUrl = readyChapterUrl;
+  audio.src = chapterBlobUrl || chapterStreamUrl(chapter);
   audio.playbackRate=speed;
   audio.currentTime=ticksToSeconds(startTicks) || 0;
   audiobookPendingResume={chapterId:chapter.id,seconds:ticksToSeconds(startTicks)||0,generation};
@@ -1160,6 +1215,7 @@ async function startAudiobookSession(book,chapter,{positionTicks=chapter.positio
   diag(`chapter start: ${chapter.title || chapter.id}`);
   await ensureAudiobookSession(chapter, generation, ticksToSeconds(startTicks)||0);
   await playAttempt;
+  prefetchNextChapter();   // fire and forget: the chapter that just started must not wait on it
   updateMediaSession();renderAll();
 }
 function playAudiobook(bookId,chapterId,{positionTicks,autoplay=true}={}){
@@ -1256,7 +1312,7 @@ async function playEpisode(show, ep, {reset=false}={}){
     audiobookPlaybackGeneration++;
   }
   currentShowId = show.id; currentGuid = ep.guid;
-  revokeCachedBlob();
+  revokeCachedBlob(); revokeChapterBlob();
   // Use cached audio if available
   const cached = await getCachedBlobUrl(ep);
   if(cached){
@@ -2071,6 +2127,7 @@ setInterval(() => {
   // A stream that stops yielding media looks exactly like a chapter that ended: the clock
   // stops and nothing says why. This also covers the chapter that never started at all.
   audiobookStalledIfDead('stalled 40s');
+  prefetchNextChapter();   // a failed prefetch retries here, once per chapter
 }, 30000);
 
 $('#addBtn').addEventListener('click', openAddModal);

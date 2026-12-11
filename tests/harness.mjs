@@ -62,7 +62,7 @@ export function bootCaster(executable = source) {
   const timeouts = new Map();
   const navigator = {mediaSession:{setPositionState(){},setActionHandler(){},playbackState:'paused'}};
   const context = vm.createContext({
-    document, window, navigator, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, JellyfinClient, genericNormalizeChapters, createDeviceId,
+    document, window, navigator, Blob, URL, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, JellyfinClient, genericNormalizeChapters, createDeviceId,
     appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate,
     localStorage:{get length(){return store.size},getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k),key:i=>Array.from(store.keys())[i]??null,[Symbol.iterator]:function*(){for(const entry of store)yield entry}},
     sessionStorage:{getItem:k=>store.get(`session:${k}`)??null,setItem:(k,v)=>store.set(`session:${k}`,String(v)),removeItem:k=>store.delete(`session:${k}`)},

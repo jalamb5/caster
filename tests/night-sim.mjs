@@ -315,6 +315,24 @@ const scenarios = {
     app.check('progress reaches the server as a session report', Boolean(progress), progress.slice(9));
   },
 
+  async prefetch(app, { last }) {
+    console.log('\nprefetch — the next chapter is on the device before the boundary arrives');
+    const book = last;
+    const middle = book.chapters[Math.floor(book.chapters.length / 2)];
+    await app.startFromContinue(book, middle);
+    const mark = await app.mark();
+    const warm = await app.waitFor(/prefetched next chapter/, 150000, mark).catch(() => '');
+    app.check('the next chapter is downloaded while this one plays', Boolean(warm), warm.slice(9));
+
+    await app.cdp.send('Network.setBlockedURLs', { urls: ['*/Audio/*'] });
+    await app.seekToEnd();
+    await app.waitFor(/chapter ended — advancing/, 40000, mark);
+    const playing = await app.waitForMedia('!a.paused && a.readyState >= 2', 30000);
+    const lines = (await app.since(mark)).join(' | ');
+    app.check('the boundary plays with the network cut', playing && !/media error/.test(lines), playing ? 'played from the device' : 'did not play');
+    await app.cdp.send('Network.setBlockedURLs', { urls: [] });
+  },
+
   async end(app, { last, first }) {
     console.log('\nend of book — the last chapter must start the next book in the series');
     await app.startFromContinue(last, last.chapters.at(-1));
@@ -402,12 +420,13 @@ const scenarios = {
   await connectJellyfin();
   const ctx = await targetSeries();
   const only = opt('only');
-  const run = only ? [only] : ['clean', 'end', 'api', 'stream', 'hidden'];
+  const run = only ? [only] : ['clean', 'end', 'prefetch', 'api', 'stream', 'hidden'];
   for (const name of run) if (!scenarios[name]) throw new Error(`unknown scenario "${name}" — try: ${Object.keys(scenarios).join(', ')}`);
   console.log(`night-sim — series "${ctx.first.name}" … "${ctx.last.name}" (${ctx.books.length} books, ${ctx.last.chapters.length} chapters in the last)`);
 
   const chapters = [...new Map([
     ctx.last.chapters.at(-1), ctx.last.chapters.at(-2), ctx.last.chapters.at(-3),
+    ctx.last.chapters[Math.floor(ctx.last.chapters.length / 2)],
     ctx.first.chapters[0], ctx.first.chapters.at(-1),
   ].filter(Boolean).map(chapter => [chapter.id, chapter])).values()];
   const originals = new Map();

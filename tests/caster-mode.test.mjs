@@ -1359,3 +1359,63 @@ test('a listener with no podcast shows still gets Continue listening on the empt
   assert.match(markup, /Continue listening/, 'an empty podcast library must not hide the audiobook in progress');
   assert.match(markup, /No shows yet/);
 });
+
+
+
+/* ---- chapter prefetch: listening is live, so the boundary is where a night dies (2026-12-11) ---- */
+const settle = async (context, rounds = 6) => {
+  for (let i = 0; i < rounds; i++) { await new Promise(r => setImmediate(r)); await flushChains(context, 2); }
+};
+const bootWithFetch = (chapters, fetchBody) => {
+  const boot = bootCaster();
+  vm.runInContext("audiobookUser={Id:'u',Name:'Justin'};", boot.context);
+  boot.context.__client = makeJellyfinClient(chapters);
+  makeChapterContext(boot.context, chapters);
+  boot.context.__fetchBody = fetchBody;
+  vm.runInContext(`
+    audiobookClient = __client;
+    audiobookServerUrl = 'https://example.test';
+    globalThis.__fetched = [];
+    fetch = async (url) => { __fetched.push(String(url)); return __fetchBody(url); };
+  `, boot.context, {timeout:5000});
+  return boot;
+};
+
+test('the chapter after the one playing is downloaded while it plays', async () => {
+  const chapters = chaptersOf('a book');
+  const {context} = bootWithFetch(chapters, async () => ({ ok:true, status:206, blob: async()=>new Blob(['x']) }));
+
+  await vm.runInContext("startAudiobookSession({id:'b1'}, chapterList[0], {positionTicks:0, autoplay:true})", context, {timeout:5000});
+  await settle(context);
+
+  const fetched = vm.runInContext('__fetched', context);
+  assert.equal(fetched.length, 1, 'one chapter, fetched once');
+  assert.match(fetched[0], new RegExp(chapters[1].id), 'and it is the chapter after the one playing');
+  assert.match(vm.runInContext("casterDiag.join(' | ')", context), /prefetched next chapter/);
+});
+
+test('a prefetched chapter plays from the device instead of the network', async () => {
+  const chapters = chaptersOf('a book');
+  const {context} = bootWithFetch(chapters, async () => ({ ok:true, status:206, blob: async()=>new Blob(['x']) }));
+  await vm.runInContext("startAudiobookSession({id:'b1'}, chapterList[0], {positionTicks:0, autoplay:true})", context, {timeout:5000});
+  await settle(context);
+  const before = vm.runInContext('__fetched.length', context);
+
+  await vm.runInContext("startAudiobookSession({id:'b1'}, chapterList[1], {positionTicks:0, autoplay:true})", context, {timeout:5000});
+  await settle(context);
+
+  assert.match(vm.runInContext('audio.src', context), /^blob:/, 'the boundary is a local file');
+  assert.equal(vm.runInContext('__fetched.length', context), before, 'and it costs no new fetch to start');
+});
+
+test('a failed prefetch leaves streaming exactly as it was', async () => {
+  const chapters = chaptersOf('a book');
+  const {context} = bootWithFetch(chapters, async () => { throw new Error('offline'); });
+  await vm.runInContext("startAudiobookSession({id:'b1'}, chapterList[0], {positionTicks:0, autoplay:true})", context, {timeout:5000});
+  await settle(context);
+  assert.match(vm.runInContext("casterDiag.join(' | ')", context), /prefetch failed: offline/);
+
+  await vm.runInContext("startAudiobookSession({id:'b1'}, chapterList[1], {positionTicks:0, autoplay:true})", context, {timeout:5000});
+  await settle(context);
+  assert.match(vm.runInContext('audio.src', context), /Audio\/b1-ch2\/stream/, 'the next chapter still streams live');
+});
