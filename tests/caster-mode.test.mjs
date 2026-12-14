@@ -34,6 +34,41 @@ test('podcast flow retains random next and shuffle-all behavior', async () => {
   assert.equal(url, 'b.mp3');
 });
 
+test('shuffle groupings: a subset narrows the pool, a stale id falls back to all', async () => {
+  const {context} = bootCaster();
+  const result = vm.runInContext(`(() => {
+    const mk = (id) => ({ id, title:id, episodes:[{guid:id+'-1',url:id+'1.mp3'},{guid:id+'-2',url:id+'2.mp3'}] });
+    state.shows=[mk('a'), mk('b')];
+    state.settings.shuffleOnly=['b'];
+    const only = []; for(let i=0;i<60;i++) only.push(pickAcrossShows().show.id);
+    state.settings.shuffleOnly=['deleted-show'];
+    const stale = []; for(let i=0;i<60;i++) stale.push(pickAcrossShows().show.id);
+    state.settings.shuffleOnly=[];
+    const all = []; for(let i=0;i<60;i++) all.push(pickAcrossShows().show.id);
+    return { only:[...new Set(only)].join(','), stale:[...new Set(stale)].sort().join(','), all:[...new Set(all)].sort().join(',') };
+  })()`, context);
+  assert.equal(result.only, 'b');
+  assert.equal(result.stale, 'a,b');
+  assert.equal(result.all, 'a,b');
+});
+
+test('the legs card appears only once a URL is set', async () => {
+  const {context} = bootCaster();
+  // Assert on the rendered markup: the harness's $() answers with a stub for ANY id,
+  // so querySelector('#legsCard') proves nothing.
+  const before = vm.runInContext(`(() => {
+    state.shows=[{id:'a',title:'A',artwork:'',episodes:[{guid:'g',url:'a.mp3'}]}];
+    state.settings.legsUrl=''; renderHome();
+    return document.querySelector('#view').innerHTML.includes('id="legsCard"');
+  })()`, context);
+  const after = vm.runInContext(`(() => {
+    state.settings.legsUrl='https://example.invalid/m/legs'; renderHome();
+    return document.querySelector('#view').innerHTML.includes('id="legsCard"');
+  })()`, context);
+  assert.equal(before, false);
+  assert.equal(after, true);
+});
+
 test('audiobook chapters advance sequentially without calling podcast selection', async () => {
   const {context} = bootCaster();
   vm.runInContext(`(() => {

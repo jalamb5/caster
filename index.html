@@ -246,8 +246,8 @@ input[type=range]{width:100%;accent-color:var(--accent);}
 <div class="toast" id="toast"></div>
 
 <script type="module">
-import { JellyfinClient, createDeviceId, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, genericNormalizeChapters } from './jellyfin.mjs?v=21';
-import { appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate } from './sleep.mjs?v=21';
+import { JellyfinClient, createDeviceId, nextChapter, ticksToSeconds, secondsToTicks, buildStreamUrl, normalizeServerUrl, genericNormalizeChapters } from './jellyfin.mjs?v=22';
+import { appendEvent, loadEvents, groupEventsByNight, analyzeNight, summarizeNight, pruneOldEvents, localDate } from './sleep.mjs?v=22';
 'use strict';
 /* ============================================================
    Caster — shuffle your podcasts. Single-file PWA.
@@ -260,8 +260,8 @@ const LS_KEY = 'caster.v1';
 let state;
 function loadState(){
   try{ const raw = localStorage.getItem(LS_KEY); if(raw){ state = JSON.parse(raw); } }catch(e){}
-  if(!state || !state.shows) state = { shows:[], settings:{ freshness:60, repeatGuardHours:6, customProxy:'' } };
-  state.settings = Object.assign({ freshness:60, repeatGuardHours:6, customProxy:'' }, state.settings||{});
+  if(!state || !state.shows) state = { shows:[], settings:{ freshness:60, repeatGuardHours:6, customProxy:'', legsUrl:'', shuffleOnly:[] } };
+  state.settings = Object.assign({ freshness:60, repeatGuardHours:6, customProxy:'', legsUrl:'', shuffleOnly:[] }, state.settings||{});
   state.bundledUpdated = state.bundledUpdated || '';
 }
 function saveState(){ try{ localStorage.setItem(LS_KEY, JSON.stringify(state)); }catch(e){ console.warn('save failed', e); } }
@@ -429,7 +429,7 @@ async function downloadRandomBatch(count = 5){
    episode guid. New episodes appear after `python3 refresh_feeds.py` + push. */
 async function loadBundledShows(){
   try{
-    const r = await fetch('feeds.json?v=21');
+    const r = await fetch('feeds.json?v=22');
     if(!r.ok) throw new Error('HTTP ' + r.status);
     const data = await r.json();
     state.bundledUpdated = data.updated || '';
@@ -485,11 +485,20 @@ function pickEpisode(show, excludeGuid, t=now()){
   for(const e of pool){ r -= episodeWeight(e,t); if(r <= 0) return e; }
   return pool[pool.length-1];
 }
-/* Shuffle across ALL shows: pick the show first, weighted by unplayed count
-   (so a show with lots of unheard episodes dominates), then a weighted episode
-   inside it. An all-heard show still gets a share — never excluded. */
+/* Shuffle: pick the show first, weighted by unplayed count (so a show with lots of
+   unheard episodes dominates), then a weighted episode inside it. An all-heard show
+   still gets a share — never excluded. Groupings narrow the pool: a chosen subset of
+   shows, empty = all. Ids that no longer exist are ignored, and a subset matching
+   nothing falls back to everything, so a deleted show can't empty the pool. */
+function shuffleShows(){
+  const usable = state.shows.filter(s => (s.episodes||[]).some(e => e.url));
+  const only = (state.settings && state.settings.shuffleOnly) || [];
+  if(!only.length) return usable;
+  const picked = usable.filter(s => only.includes(s.id));
+  return picked.length ? picked : usable;
+}
 function pickAcrossShows(t=now()){
-  const shows = state.shows.filter(s => (s.episodes||[]).some(e => e.url));
+  const shows = shuffleShows();
   if(!shows.length) return null;
   const weight = s => 1 + unplayedCount(s) * 2;
   const total = shows.reduce((a,s) => a + weight(s), 0);
@@ -709,7 +718,7 @@ function clearAudiobookResume(){
 const CASTER_BOOKMARK_KEY = 'caster.audiobooks.v1';
 // Shown on the audiobook screen so "which build is this phone running, and is it
 // actually connected" is answerable at a glance instead of by server forensics.
-const CASTER_BUILD = '2026-12-11d';
+const CASTER_BUILD = '2026-12-14a';
 // Persistent event log. Every "why did it stop reporting" question we have put to his
 // phone over three days is answerable from this buffer instead of a server probe.
 const CASTER_DIAG_KEY = 'caster.diag.v1';
@@ -1525,12 +1534,20 @@ function renderHome(){
     $('#modeBooks')?.addEventListener('click', openAudiobookView);
     return;
   }
-  const totalUn = state.shows.reduce((a,s) => a + unplayedCount(s), 0);
+  const pool = shuffleShows();
+  const counted = pool.length ? pool : state.shows;
+  const totalUn = counted.reduce((a,s) => a + unplayedCount(s), 0);
+  const grouped = counted.length < state.shows.length;
   const sleepCard = (() => {
     const s = getLastNightSummary();
     if(!s) return '';
     return `<div class="card shuffle-all" id="sleepCard" style="margin-top:12px"><div style="display:flex;align-items:center;gap:14px"><div class="sa-icon">🌙</div><div style="flex:1;min-width:0"><div style="font-weight:700;font-size:16.5px">Last night</div><div class="small muted mono">${esc(s.summary)}</div></div><button class="chip" id="sleepDismiss" title="Dismiss for today">✕</button></div></div>`;
   })();
+  // The legs log lives here, not in the header: at phone width the header is already full
+  // ({h1} + sleep chip + three 40px buttons), so a fifth control overflows. This is one tap
+  // from the screen he opens anyway, and it only appears once the URL is set.
+  const legsUrl = ((state.settings && state.settings.legsUrl) || '').trim();
+  const legsCard = legsUrl ? `<div class="card" id="legsCard" style="margin-top:12px;cursor:pointer"><div style="display:flex;align-items:center;gap:14px"><div class="sa-icon">🦵</div><div style="flex:1;min-width:0"><div style="font-weight:700;font-size:16.5px">Legs log</div><div class="small muted mono">open tonight's log</div></div><span style="font-size:20px;color:var(--muted)">›</span></div></div>` : '';
   v.innerHTML = `
     <div class="row" style="margin:6px 0 12px;justify-content:stretch">
       <button class="chip primary" id="modePodcasts" style="flex:1">🎙 Podcasts</button>
@@ -1542,11 +1559,13 @@ function renderHome(){
       <div style="display:flex;align-items:center;gap:14px">
         <div class="sa-icon">🎲</div>
         <div style="flex:1;min-width:0">
-          <div style="font-weight:700;font-size:16.5px">Shuffle all shows</div>
-          <div class="small muted mono">${totalUn} unplayed across ${state.shows.length} shows — one tap, all night</div>
+          <div style="font-weight:700;font-size:16.5px">Shuffle ${grouped ? 'chosen shows' : 'all shows'}</div>
+          <div class="small muted mono">${totalUn} unplayed across ${counted.length} show${counted.length===1?'':'s'}${grouped ? ' of ' + state.shows.length : ''} — one tap, all night</div>
         </div>
+        <button class="chip" id="shufflePick" style="flex:0 0 auto">Choose</button>
       </div>
     </div>
+    ${legsCard}
     <div class="card" style="padding:4px 12px">
       ${state.shows.map(s => `
         <div class="show" data-open="${s.id}" style="border-radius:10px">
@@ -1562,6 +1581,8 @@ function renderHome(){
   $('#modeBooks').addEventListener('click', openAudiobookView);
   $('#homeResume')?.addEventListener('click', resumeAudiobookQuick);
   $('#shuffleAllCard').addEventListener('click', shuffleAll);
+  $('#shufflePick').addEventListener('click', e => { e.stopPropagation(); openShufflePicker(); });
+  $('#legsCard')?.addEventListener('click', () => window.open(state.settings.legsUrl, '_blank', 'noopener'));
   $('#sleepDismiss')?.addEventListener('click', () => {
     try{ localStorage.setItem(SLEEP_DISMISS_KEY, localDate(Date.now())); }catch(e){}
     const card = $('#sleepCard'); if(card) card.remove();
@@ -1814,6 +1835,31 @@ function openAddModal(){
   });
 }
 
+function openShufflePicker(){
+  const only = state.settings.shuffleOnly || [];
+  const row = s => `<label class="row" style="gap:10px;padding:9px 0;align-items:center;cursor:pointer">
+      <input type="checkbox" data-show="${esc(s.id)}" ${(!only.length || only.includes(s.id)) ? 'checked' : ''} style="width:18px;height:18px;flex:0 0 auto;accent-color:var(--accent)">
+      <span style="flex:1;min-width:0">${esc(s.title)}</span>
+      <span class="small muted mono">${unplayedCount(s)} unplayed</span>
+    </label>`;
+  openModal('Shuffle from', `
+    <div id="shuffleList">${state.shows.map(row).join('')}</div>
+    <p class="hint">Ticked shows are in the shuffle. All ticked means everything.</p>
+    <div class="row" style="justify-content:flex-end;gap:8px;margin-top:14px">
+      <button class="chip" id="shuffleReset">All shows</button>
+      <button class="chip primary" id="shuffleSave">Save</button>
+    </div>`, () => {
+    $('#shuffleReset').addEventListener('click', () => {
+      state.settings.shuffleOnly = []; saveState(); closeModal(); renderAll();
+    });
+    $('#shuffleSave').addEventListener('click', () => {
+      const ids = [...document.querySelectorAll('#shuffleList [data-show]')].filter(el => el.checked).map(el => el.dataset.show);
+      state.settings.shuffleOnly = ids.length === state.shows.length ? [] : ids;
+      saveState(); closeModal(); renderAll();
+    });
+  });
+}
+
 function openSettingsModal(){
   const s = state.settings;
   openModal('Settings', `
@@ -1826,6 +1872,9 @@ function openSettingsModal(){
     <label class="f">Custom CORS proxy (optional — e.g. your own Mini proxy)</label>
     <input type="text" id="proxyInput" placeholder="https://…/fetch?url=" value="${esc(s.customProxy)}">
     <p class="hint">Leave blank to try direct, then your own server's /fetch. Point at your own proxy to keep feed fetches private.</p>
+    <label class="f">Legs log (optional — your Yuvomi module)</label>
+    <input type="text" id="legsInput" placeholder="https://…/m/legs" value="${esc(s.legsUrl||'')}">
+    <p class="hint">Adds a 🦵 chip in the header that opens it. The URL stays in this browser — it is never in the app's code.</p>
     <p class="hint" id="bundledDate">${state.bundledUpdated ? 'Bundled show data: updated ' + esc(new Date(state.bundledUpdated).toLocaleDateString()) + '.' : ''}</p>
     <div id="sleepTrend"></div>
   `, () => {
@@ -1833,6 +1882,7 @@ function openSettingsModal(){
     fresh.addEventListener('input', () => { state.settings.freshness = +fresh.value; $('#freshLabel').textContent = '~' + fresh.value + ' days since last heard → back to full strength'; saveState(); });
     guard.addEventListener('input', () => { state.settings.repeatGuardHours = +guard.value; $('#guardLabel').textContent = guard.value + ' hour(s) — stops the same episode coming back tonight'; saveState(); });
     $('#proxyInput').addEventListener('change', e => { state.settings.customProxy = e.target.value.trim(); saveState(); });
+    $('#legsInput').addEventListener('change', e => { state.settings.legsUrl = e.target.value.trim(); saveState(); renderAll(); });
     const bd = $('#bundledDate');
     if(bd && state.bundledUpdated) bd.textContent = 'Bundled show data: updated ' + new Date(state.bundledUpdated).toLocaleDateString() + ' — run refresh_feeds.py and push to refresh.';
     renderSleepTrend();
